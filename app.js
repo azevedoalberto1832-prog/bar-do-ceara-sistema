@@ -1,6 +1,9 @@
 "use strict";
 /* Bar do Ceará — protótipo demonstrável
-   PDV + delivery + comandas + fiado. Dados locais (localStorage). */
+   PDV + delivery + comandas + fiado.
+   Sem config do Supabase: dados locais (localStorage), como antes.
+   Com config preenchida (config.js): pedidos de delivery sincronizam
+   online entre o celular do cliente e o painel da loja. */
 
 const BRL = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
 const fmt = (v) => BRL.format(v || 0);
@@ -19,6 +22,128 @@ const ORDER_STATUS = ["novo", "preparando", "saiu", "entregue"];
 const ORDER_LABEL = { novo: "Novo", preparando: "Preparando", saiu: "Saiu pra entrega", entregue: "Entregue", cancelado: "Cancelado" };
 const ORDER_BADGE = { novo: "amber", preparando: "blue", saiu: "amber", entregue: "green", cancelado: "red" };
 const DELIVERY_FEE = 5;
+
+/* ---------- Configuração da loja / sincronização online ---------- */
+const APP_CONFIG = (typeof window !== "undefined" && window.BAR_CEARA_CONFIG) || {};
+const LOJA_NOME = APP_CONFIG.LOJA_NOME || "Bar do Ceará";
+const LOJA_WHATSAPP_OFICIAL = APP_CONFIG.LOJA_WHATSAPP_OFICIAL || "";
+const PREVISAO_ENTREGA = APP_CONFIG.PREVISAO_ENTREGA || "30–45 min";
+const SUPABASE_URL = String(APP_CONFIG.SUPABASE_URL || "").replace(/\/+$/, "");
+const SUPABASE_ANON_KEY = String(APP_CONFIG.SUPABASE_ANON_KEY || "");
+const syncEnabled = () => Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
+const SYNC_POLL_MS = 4000;
+
+/* Telefone brasileiro -> só dígitos com DDI 55 (formato do wa.me).
+   Aceita "(34) 99999-9999", "34999999999" ou já com 55. Retorna null se inválido. */
+function normalizePhoneBR(phone) {
+  let digits = String(phone || "").replace(/\D/g, "");
+  if (digits.startsWith("55") && (digits.length === 12 || digits.length === 13)) digits = digits.slice(2);
+  if (digits.length !== 10 && digits.length !== 11) return null;
+  return "55" + digits;
+}
+const formatPhoneBR = (phone) => {
+  const d = normalizePhoneBR(phone);
+  if (!d) return String(phone || "");
+  const local = d.slice(2);
+  return local.length === 11
+    ? `(${local.slice(0, 2)}) ${local.slice(2, 7)}-${local.slice(7)}`
+    : `(${local.slice(0, 2)}) ${local.slice(2, 6)}-${local.slice(6)}`;
+};
+
+/* Mensagens prontas de confirmação manual pelo WhatsApp da loja.
+   Fase futura: este mesmo texto pode ser enviado pelo módulo de chatbot plugável. */
+function orderWhatsAppMessage(order, kind = "confirmacao") {
+  const first = String(order.customer || "").trim().split(" ")[0] || "cliente";
+  const items = (order.items || []).map((i) => `• ${i.qty}× ${i.name}`).join("\n");
+  const official = LOJA_WHATSAPP_OFICIAL
+    ? `Dúvidas, reclamações ou fiado: chama no nosso número oficial ${formatPhoneBR(LOJA_WHATSAPP_OFICIAL)}.`
+    : "Dúvidas, reclamações ou fiado: chama no número oficial da loja.";
+  if (kind === "saiu") {
+    return `Oi, ${first}! Aqui é do ${LOJA_NOME} 🛵\nSeu pedido #${order.code} saiu pra entrega!\n\n${items}\n\nTotal: ${fmt(order.total)} (${PAY_LABEL[order.pay] || order.pay} na entrega)\nEndereço: ${order.address}\n\n${official}`;
+  }
+  return `Oi, ${first}! Aqui é do ${LOJA_NOME} 🍻\nPedido #${order.code} confirmado e já estamos preparando!\n\n${items}\n\nTotal: ${fmt(order.total)} (${PAY_LABEL[order.pay] || order.pay} na entrega)\nPrevisão de entrega: ${PREVISAO_ENTREGA}\nEndereço: ${order.address}\n\n${official}`;
+}
+function orderWhatsAppLink(order, kind = "confirmacao") {
+  const phone = normalizePhoneBR(order.phone);
+  if (!phone) return null;
+  return `https://wa.me/${phone}?text=${encodeURIComponent(orderWhatsAppMessage(order, kind))}`;
+}
+
+/* ---------- Supabase (REST, sem build) ---------- */
+async function supabaseFetch(path, options = {}) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+    ...options,
+    headers: {
+      apikey: SUPABASE_ANON_KEY,
+      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+      "Content-Type": "application/json",
+      ...(options.headers || {}),
+    },
+  });
+  if (!res.ok) throw new Error(`Supabase ${res.status}: ${await res.text()}`);
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+const orderToRow = (o) => ({
+  id: o.id, status: o.status, customer: o.customer, phone: o.phone,
+  address: o.address, note: o.note || "", pay: o.pay, fee: o.fee,
+  items: o.items, total: o.total, created_at: o.at,
+});
+const rowToOrder = (r) => ({
+  id: r.id, code: r.code, at: r.created_at, status: r.status,
+  customer: r.customer, phone: r.phone, address: r.address, note: r.note || "",
+  pay: r.pay, fee: Number(r.fee), items: r.items || [], total: Number(r.total), remote: true,
+});
+async function syncPushOrder(order) {
+  if (!syncEnabled()) return null;
+  const rows = await supabaseFetch("pedidos", {
+    method: "POST",
+    headers: { Prefer: "return=representation" },
+    body: JSON.stringify(orderToRow(order)),
+  });
+  const row = Array.isArray(rows) ? rows[0] : rows;
+  if (row) { order.code = row.code; order.remote = true; }
+  return row;
+}
+async function syncPullOrders() {
+  if (!syncEnabled()) return [];
+  const rows = await supabaseFetch("pedidos?select=*&order=created_at.desc&limit=50", { method: "GET" });
+  return (rows || []).map(rowToOrder);
+}
+async function syncPatchStatus(order) {
+  if (!syncEnabled() || !order.remote) return null;
+  return supabaseFetch(`pedidos?id=eq.${encodeURIComponent(order.id)}`, {
+    method: "PATCH",
+    headers: { Prefer: "return=representation" },
+    body: JSON.stringify({ status: order.status, updated_at: new Date().toISOString() }),
+  });
+}
+/* Mescla pedidos remotos no estado local (remoto vence; seeds locais ficam). */
+function mergeRemoteOrders(remoteOrders) {
+  let changed = false;
+  for (const remote of remoteOrders) {
+    const idx = state.orders.findIndex((o) => o.id === remote.id);
+    if (idx === -1) { state.orders.push(remote); changed = true; }
+    else if (JSON.stringify(state.orders[idx]) !== JSON.stringify(remote)) { state.orders[idx] = remote; changed = true; }
+    if (remote.code >= state.nextOrderCode) state.nextOrderCode = remote.code + 1;
+  }
+  if (changed) save();
+  return changed;
+}
+let syncPollingStarted = false;
+async function pollRemoteOrders() {
+  try {
+    const changed = mergeRemoteOrders(await syncPullOrders());
+    const modalOpen = typeof document !== "undefined" && document.querySelector && document.querySelector("#modalBackdrop");
+    if (changed && !modalOpen && ["pedidos", "inicio"].includes(ui.view)) render();
+  } catch (err) { console.warn("Sincronização de pedidos falhou:", err); }
+}
+function startSyncPolling() {
+  if (!syncEnabled() || syncPollingStarted || typeof setInterval === "undefined") return;
+  syncPollingStarted = true;
+  pollRemoteOrders();
+  setInterval(pollRemoteOrders, SYNC_POLL_MS);
+}
 
 const CATEGORIES = ["Todos", "Jantinha", "Porções", "Bebidas", "Copão", "Mercearia", "Doces e salgados"];
 const PRODUCTS = [
@@ -344,8 +469,11 @@ function finishSale() {
 /* ---------- Delivery: painel de pedidos ---------- */
 function viewPedidos() {
   const orders = [...state.orders].sort((a, b) => new Date(b.at) - new Date(a.at));
-  if (!orders.length) return `<div class="card empty"><div class="big">🛵</div>Nenhum pedido ainda.<br>Faça um pedido na aba <b>Cardápio do cliente</b> pra ver ele cair aqui.</div>`;
-  return `<div class="orders">${orders.map((o) => {
+  const syncBadge = syncEnabled()
+    ? `<div class="toolbar"><span class="badge green">🟢 Sincronização online ativa — pedidos de outro celular caem aqui</span></div>`
+    : `<div class="toolbar"><span class="badge amber">Modo local — preencha o config.js (Supabase) pra receber pedido de outro celular</span></div>`;
+  if (!orders.length) return `${syncBadge}<div class="card empty"><div class="big">🛵</div>Nenhum pedido ainda.<br>Faça um pedido na aba <b>Cardápio do cliente</b> pra ver ele cair aqui.</div>`;
+  return `${syncBadge}<div class="orders">${orders.map((o) => {
     const step = ORDER_STATUS.indexOf(o.status);
     const next = ORDER_STATUS[step + 1];
     return `<div class="card order">
@@ -359,14 +487,16 @@ function viewPedidos() {
       <div class="order-items">${o.items.map((i) => `${i.qty}× ${esc(i.name)} <span style="float:right">${fmt(i.price * i.qty)}</span>`).join("<br>")}
         <br><span class="muted">Entrega</span> <span style="float:right">${fmt(o.fee)}</span></div>
       <div class="order-foot"><div><div class="muted small-text">${PAY_LABEL[o.pay]} na entrega</div><b class="money" style="font-size:19px">${fmt(o.total)}</b></div>
-      <div style="margin-left:auto;display:flex;gap:8px">
+      <div style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
+        ${["novo", "preparando"].includes(o.status) && orderWhatsAppLink(o, "confirmacao") ? `<a class="btn outline small" target="_blank" rel="noopener" href="${orderWhatsAppLink(o, "confirmacao")}">💬 Confirmar no WhatsApp</a>` : ""}
+        ${o.status === "saiu" && orderWhatsAppLink(o, "saiu") ? `<a class="btn outline small" target="_blank" rel="noopener" href="${orderWhatsAppLink(o, "saiu")}">💬 Avisar que saiu</a>` : ""}
         ${o.status === "novo" ? `<button class="btn outline small" onclick="cancelOrder('${o.id}')">Cancelar</button>` : ""}
         ${next ? `<button class="btn small" onclick="advanceOrder('${o.id}')">${{ preparando: "Aceitar e preparar", saiu: "Saiu pra entrega", entregue: "Marcar entregue" }[next]} →</button>` : ""}
       </div></div>
     </div>`;
   }).join("")}</div>`;
 }
-function advanceOrder(id) {
+async function advanceOrder(id) {
   const o = state.orders.find((x) => x.id === id);
   const next = ORDER_STATUS[ORDER_STATUS.indexOf(o.status) + 1];
   if (!next) return;
@@ -374,10 +504,12 @@ function advanceOrder(id) {
   if (next === "entregue") state.sales.push({ id: uid(), at: new Date().toISOString(), origin: "delivery", pay: o.pay, total: o.total, items: o.items, client: o.customer });
   save(); render();
   toast(next === "entregue" ? `Pedido #${o.code} entregue e lançado no caixa ✅` : `Pedido #${o.code}: ${ORDER_LABEL[next]}`);
+  try { await syncPatchStatus(o); } catch (err) { console.warn(err); toast("Status mudou aqui, mas falhou ao sincronizar online.", true); }
 }
-function cancelOrder(id) {
+async function cancelOrder(id) {
   const o = state.orders.find((x) => x.id === id);
   o.status = "cancelado"; save(); render(); toast(`Pedido #${o.code} cancelado.`);
+  try { await syncPatchStatus(o); } catch (err) { console.warn(err); toast("Cancelou aqui, mas falhou ao sincronizar online.", true); }
 }
 
 /* ---------- Delivery: cardápio do cliente ---------- */
@@ -387,7 +519,7 @@ function viewCardapio() {
   <div class="hero">
     <h2>Bar do Ceará 🍻</h2>
     <p>Jantinha, porções, cerveja gelada, copão e mercearia — pede aí que a gente entrega.</p>
-    <div class="meta"><span>🟢 Aberto agora</span><span>🛵 Entrega ${fmt(DELIVERY_FEE)}</span><span>⏱️ 30–45 min</span><span>◆ Pix • 💵 Dinheiro • 💳 Cartão</span></div>
+    <div class="meta"><span>🟢 Aberto agora</span><span>🛵 Entrega ${fmt(DELIVERY_FEE)}</span><span>⏱️ ${PREVISAO_ENTREGA}</span><span>◆ Pix • 💵 Dinheiro • 💳 Cartão</span></div>
   </div>
   <div class="pos-layout">
     <div>
@@ -432,7 +564,7 @@ function afterCardapio() {
 const setMenuCat = (c) => { ui.menuCat = c; render(); };
 const addToDelivery = (pid) => { changeCart(ui.deliveryCart, pid, 1); render(); };
 const changeDeliveryCart = (pid, d) => { changeCart(ui.deliveryCart, pid, d); render(); };
-function sendOrder() {
+async function sendOrder() {
   const name = $("#custName").value.trim(), phone = $("#custPhone").value.trim(), address = $("#custAddress").value.trim();
   if (!name || !phone || !address) { toast("Preencha nome, WhatsApp e endereço pra enviar o pedido.", true); return; }
   const items = cartItems(ui.deliveryCart);
@@ -440,8 +572,13 @@ function sendOrder() {
   const order = { id: uid(), code: state.nextOrderCode++, at: new Date().toISOString(), status: "novo", customer: name, phone, address, note: $("#custNote").value.trim(), pay: $("#custPay").value, fee: DELIVERY_FEE, items, total };
   state.orders.push(order); save();
   ui.deliveryCart = {};
+  let syncNote = "";
+  if (syncEnabled()) {
+    try { await syncPushOrder(order); save(); }
+    catch (err) { console.warn(err); syncNote = "<br><b>Atenção:</b> o pedido ficou salvo neste aparelho, mas falhou ao enviar online. Confira a conexão e avise a loja pelo WhatsApp."; }
+  }
   openModal(`${modalHead("🎉 Pedido enviado!", `Pedido #${order.code} • ${fmt(total)}`)}
-    <p style="line-height:1.6">Valeu, ${esc(name.split(" ")[0])}! O Bar do Ceará já recebeu seu pedido e vai começar a preparar. Tempo estimado: <b>30–45 min</b>.</p>
+    <p style="line-height:1.6">Valeu, ${esc(name.split(" ")[0])}! O Bar do Ceará já recebeu seu pedido e vai começar a preparar. Tempo estimado: <b>${PREVISAO_ENTREGA}</b>.${syncNote}</p>
     <div class="receipt">${items.map((i) => `${i.qty}× ${esc(i.name)} <span style="float:right">${fmt(i.price * i.qty)}</span>`).join("<br>")}
     <br>Entrega <span style="float:right">${fmt(DELIVERY_FEE)}</span><br><strong>Total <span style="float:right">${fmt(total)}</span></strong><br>
     <em>${PAY_LABEL[order.pay]} na entrega • ${esc(address)}</em></div>
@@ -621,7 +758,7 @@ function fiadoDetail(c) {
       <button class="btn amber" onclick="fiadoLaunchModal('${c.id}')">+ Lançar compra</button>
       <button class="btn" ${bal <= 0 ? "disabled" : ""} onclick="fiadoPayModal('${c.id}')">💰 Receber pagamento</button>
     </div>
-    <a class="btn outline block" target="_blank" rel="noopener" href="https://wa.me/55${c.phone.replace(/\D/g, "")}?text=${encodeURIComponent(`Oi, ${c.name.split(" ")[0]}! Aqui é do Bar do Ceará 🍻 Passando pra lembrar da caderneta: saldo de ${fmt(Math.max(0, bal))}. Quando puder passar pra acertar, a gente agradece!`)}">💬 Cobrar pelo WhatsApp</a>
+    <a class="btn outline block" target="_blank" rel="noopener" href="https://wa.me/${normalizePhoneBR(c.phone) || c.phone.replace(/\D/g, "")}?text=${encodeURIComponent(`Oi, ${c.name.split(" ")[0]}! Aqui é do Bar do Ceará 🍻 Passando pra lembrar da caderneta: saldo de ${fmt(Math.max(0, bal))}. Quando puder passar pra acertar, a gente agradece!`)}">💬 Cobrar pelo WhatsApp</a>
     <h3 style="margin:22px 0 6px;font-size:15px">Histórico</h3>
     ${[...c.history].reverse().map((m) => `
       <div class="mov"><span>${m.type === "compra" ? "🛒" : "💰"}</span>
@@ -700,3 +837,11 @@ $("#resetDemoMobile").addEventListener("click", resetDemo);
 $("#todayChip").textContent = new Date().toLocaleDateString("pt-BR", { weekday: "short", day: "2-digit", month: "short" });
 save();
 render();
+startSyncPolling();
+if (typeof navigator !== "undefined" && "serviceWorker" in navigator && typeof location !== "undefined" && location.protocol.startsWith("http")) {
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+}
+/* Ganchos para testes automatizados (não afetam o uso normal). */
+if (typeof globalThis !== "undefined") {
+  globalThis.__BAR_CEARA__ = { normalizePhoneBR, formatPhoneBR, orderWhatsAppMessage, orderWhatsAppLink, syncEnabled, syncPushOrder, syncPullOrders, syncPatchStatus, mergeRemoteOrders, getState: () => state };
+}
