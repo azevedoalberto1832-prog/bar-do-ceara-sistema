@@ -1,7 +1,7 @@
 /* Service worker simples, network-first:
    sempre busca a versão nova primeiro (demonstração nunca fica
    presa numa versão velha); o cache só entra se estiver offline. */
-const CACHE = "bar-do-ceara-v2";
+const CACHE = "bar-do-ceara-v3";
 const CORE = ["./", "index.html", "styles.css", "config.js", "app.js", "manifest.json", "icon.svg"];
 
 self.addEventListener("install", (event) => {

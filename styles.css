@@ -187,3 +187,6 @@ label.field input:focus,label.field select:focus{border-color:var(--green-700);b
   .hero h2{font-size:23px}.kpi .value{font-size:24px}
 }
 @media(max-width:430px){.kpis{grid-template-columns:1fr 1fr}.quick-grid{grid-template-columns:1fr 1fr}.pay-grid{grid-template-columns:repeat(4,1fr)}}
+/* Acesso/papéis */
+#userChip .badge{white-space:nowrap}
+@media(max-width:860px){#userChip .badge{display:none}.bottom-nav button{font-size:10px}.bottom-nav button .ico{font-size:19px}}

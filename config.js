@@ -22,6 +22,17 @@ window.BAR_CEARA_CONFIG = {
   SUPABASE_URL: "",        // ex.: "https://abcdefgh.supabase.co"
   SUPABASE_ANON_KEY: "",   // chave "anon public" do projeto
 
+  // ID da loja no Supabase (tabela lojas), depois de criar a loja.
+  // Necessário para o pedido do cliente cair na loja certa.
+  LOJA_ID: "",
+
+  // PINs SÓ da demonstração local (sem Supabase), para mostrar a
+  // diferença entre proprietária e funcionário na visita.
+  // PIN demo NÃO é segurança: com Supabase preenchido, o login
+  // passa a ser email/senha e estes PINs são desativados.
+  DEMO_PIN_PROPRIETARIA: "1234",
+  DEMO_PIN_FUNCIONARIO: "1111",
+
   LOJA_NOME: "Bar do Ceará",
   // Número oficial da loja (dúvidas, reclamações, fiado).
   // Entra na mensagem de confirmação enviada ao cliente.

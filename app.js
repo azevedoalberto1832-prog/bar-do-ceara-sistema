@@ -32,6 +32,90 @@ const SUPABASE_URL = String(APP_CONFIG.SUPABASE_URL || "").replace(/\/+$/, "");
 const SUPABASE_ANON_KEY = String(APP_CONFIG.SUPABASE_ANON_KEY || "");
 const syncEnabled = () => Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
 const SYNC_POLL_MS = 4000;
+const LOJA_ID = APP_CONFIG.LOJA_ID || null;
+
+/* ---------- Acesso, papéis e privacidade ----------
+   proprietaria: tudo (caixa, fechamento, relatórios/exportação,
+     fiado completo, configurações/reset).
+   funcionario: operação (PDV, comandas, pedidos, lançar fiado),
+     SEM total/fechamento do caixa, sem exportar, sem apagar histórico.
+   cliente: só cardápio/pedido, sem conta e sem senha.
+   Com Supabase configurado: login real (Supabase Auth email/senha +
+   tabela perfis + RLS). Sem Supabase: PIN de DEMONSTRAÇÃO apenas
+   para mostrar a diferença de acesso — PIN demo NÃO é segurança. */
+const ROLE_LABEL = { proprietaria: "Proprietária", funcionario: "Funcionário" };
+const DEMO_USERS = [
+  { name: "Maria (dona)", role: "proprietaria", pin: String(APP_CONFIG.DEMO_PIN_PROPRIETARIA || "1234") },
+  { name: "Filho/funcionário", role: "funcionario", pin: String(APP_CONFIG.DEMO_PIN_FUNCIONARIO || "1111") },
+];
+const SESSION_KEY = "bar-do-ceara-session-v1";
+const CUSTOMER_KEY = "bar-do-ceara-cliente-v1";
+let session = null;
+try { session = JSON.parse(localStorage.getItem(SESSION_KEY)) || null; } catch { session = null; }
+if (session && session.expiresAt && Date.now() > session.expiresAt) session = null;
+const isOwner = () => session?.role === "proprietaria";
+const isStaff = () => Boolean(session && ROLE_LABEL[session.role]);
+function can(action) {
+  if (!isStaff()) return false;
+  const ownerOnly = ["caixa-total", "fechar-caixa", "relatorios", "exportar", "fiado-completo", "apagar-historico", "configuracoes"];
+  if (ownerOnly.includes(action)) return isOwner();
+  return true; // operação: pdv, comandas, pedidos, lancar-fiado
+}
+function saveSession(next) {
+  session = next;
+  if (next) localStorage.setItem(SESSION_KEY, JSON.stringify(next));
+  else localStorage.removeItem(SESSION_KEY);
+}
+function demoLogin(role, pin) {
+  if (syncEnabled()) throw new Error("Com Supabase configurado, o login é por email/senha (PIN demo desativado).");
+  const user = DEMO_USERS.find((u) => u.role === role && u.pin === String(pin || "").trim());
+  if (!user) throw new Error("PIN incorreto para este papel (demonstração).");
+  saveSession({ name: user.name, role: user.role, mode: "demo", at: new Date().toISOString() });
+  return session;
+}
+async function supabaseLogin(email, password) {
+  if (!syncEnabled()) throw new Error("Supabase não configurado — use o PIN de demonstração.");
+  const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+    method: "POST",
+    headers: { apikey: SUPABASE_ANON_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ email: String(email || "").trim(), password: String(password || "") }),
+  });
+  if (!res.ok) throw new Error("Email ou senha incorretos.");
+  const auth = await res.json();
+  const profRes = await fetch(`${SUPABASE_URL}/rest/v1/perfis?user_id=eq.${auth.user.id}&select=nome,papel,loja_id&limit=1`, {
+    headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${auth.access_token}` },
+  });
+  const perfis = profRes.ok ? await profRes.json() : [];
+  const perfil = Array.isArray(perfis) ? perfis[0] : null;
+  if (!perfil || !ROLE_LABEL[perfil.papel]) throw new Error("Usuário sem perfil vinculado à loja. Peça para a proprietária liberar seu acesso.");
+  saveSession({
+    name: perfil.nome || auth.user.email, role: perfil.papel, mode: "supabase",
+    email: auth.user.email, userId: auth.user.id, lojaId: perfil.loja_id,
+    accessToken: auth.access_token, refreshToken: auth.refresh_token,
+    expiresAt: Date.now() + (auth.expires_in || 3600) * 1000,
+  });
+  return session;
+}
+function logout() {
+  saveSession(null);
+  ui.view = "login";
+  render();
+  toast("Você saiu da área da loja. O cardápio do cliente continua aberto.");
+}
+/* Dados do cliente guardados SÓ no aparelho dele (sem conta/senha),
+   para pré-preencher o próximo pedido. */
+function loadCustomerData() {
+  try { return JSON.parse(localStorage.getItem(CUSTOMER_KEY)) || {}; } catch { return {}; }
+}
+function saveCustomerData(data) {
+  localStorage.setItem(CUSTOMER_KEY, JSON.stringify({ name: data.name || "", phone: data.phone || "", address: data.address || "" }));
+}
+function clearCustomerData() {
+  localStorage.removeItem(CUSTOMER_KEY);
+  ui.customerDraft = {};
+  render();
+  toast("Seus dados salvos neste aparelho foram apagados.");
+}
 
 /* Telefone brasileiro -> só dígitos com DDI 55 (formato do wa.me).
    Aceita "(34) 99999-9999", "34999999999" ou já com 55. Retorna null se inválido. */
@@ -75,7 +159,7 @@ async function supabaseFetch(path, options = {}) {
     ...options,
     headers: {
       apikey: SUPABASE_ANON_KEY,
-      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+      Authorization: `Bearer ${session?.mode === "supabase" && session.accessToken ? session.accessToken : SUPABASE_ANON_KEY}`,
       "Content-Type": "application/json",
       ...(options.headers || {}),
     },
@@ -85,6 +169,7 @@ async function supabaseFetch(path, options = {}) {
   return text ? JSON.parse(text) : null;
 }
 const orderToRow = (o) => ({
+  ...(LOJA_ID || session?.lojaId ? { loja_id: LOJA_ID || session.lojaId } : {}),
   id: o.id, status: o.status, customer: o.customer, phone: o.phone,
   address: o.address, note: o.note || "", pay: o.pay, fee: o.fee,
   items: o.items, total: o.total, created_at: o.at,
@@ -132,6 +217,7 @@ function mergeRemoteOrders(remoteOrders) {
 }
 let syncPollingStarted = false;
 async function pollRemoteOrders() {
+  if (!isStaff()) return; // cliente nunca baixa a lista de pedidos da loja
   try {
     const changed = mergeRemoteOrders(await syncPullOrders());
     const modalOpen = typeof document !== "undefined" && document.querySelector && document.querySelector("#modalBackdrop");
@@ -251,6 +337,7 @@ const ui = {
   pdvCat: "Todos", pdvSearch: "", cart: {}, pay: "pix", cashGiven: "", fiadoClient: "",
   menuCat: "Todos", menuSearch: "", deliveryCart: {},
   selectedFiado: null, fiadoSearch: "",
+  customerDraft: loadCustomerData(),
 };
 
 const NAV = [
@@ -260,7 +347,14 @@ const NAV = [
   ["cardapio", "📱", "Cardápio do cliente", "É assim que o cliente pede pelo celular"],
   ["comandas", "🍽️", "Comandas", "Mesas e balcão abertos"],
   ["fiado", "📒", "Fiado", "Caderneta digital dos clientes"],
+  ["relatorios", "🔐", "Caixa e relatórios", "Fechamento e exportação — só proprietária"],
 ];
+const OWNER_VIEWS = ["relatorios"];
+const PUBLIC_VIEWS = ["cardapio", "login"];
+function visibleNav() {
+  if (!isStaff()) return [["cardapio", "📱", "Cardápio", "Peça pelo celular"], ["login", "🔑", "Área da loja", "Login da equipe"]];
+  return NAV.filter(([v]) => !OWNER_VIEWS.includes(v) || isOwner());
+}
 
 const fiadoBalance = (c) => c.history.reduce((s, m) => s + (m.type === "compra" ? m.amount : -m.amount), 0);
 const fiadoLastPay = (c) => { const p = [...c.history].reverse().find((m) => m.type === "pagamento"); return p ? p.at : null; };
@@ -287,21 +381,109 @@ const modalHead = (title, sub = "") => `<div class="close-row"><div><h2>${title}
 
 function renderNav() {
   const counts = { pedidos: openOrders().length, comandas: state.comandas.length };
-  $("#mainNav").innerHTML = NAV.map(([v, ico, label]) =>
-    `<button class="nav-btn ${ui.view === v ? "active" : ""}" onclick="go('${v}')"><span class="ico">${ico}</span>${label}${counts[v] ? `<span class="count">${counts[v]}</span>` : ""}</button>`).join("");
-  $("#bottomNav").innerHTML = NAV.map(([v, ico, label]) =>
-    `<button class="${ui.view === v ? "active" : ""}" onclick="go('${v}')"><span class="ico">${ico}</span>${label.split(" ")[0]}${counts[v] ? `<span class="count">${counts[v]}</span>` : ""}</button>`).join("");
-  const cur = NAV.find((n) => n[0] === ui.view);
+  const nav = visibleNav();
+  $("#mainNav").innerHTML = nav.map(([v, ico, label]) =>
+    `<button class="nav-btn ${ui.view === v ? "active" : ""}" onclick="go('${v}')"><span class="ico">${ico}</span>${label}${counts[v] && isStaff() ? `<span class="count">${counts[v]}</span>` : ""}</button>`).join("");
+  $("#bottomNav").innerHTML = nav.map(([v, ico, label]) =>
+    `<button class="${ui.view === v ? "active" : ""}" onclick="go('${v}')"><span class="ico">${ico}</span>${label.split(" ")[0]}${counts[v] && isStaff() ? `<span class="count">${counts[v]}</span>` : ""}</button>`).join("");
+  const cur = [...NAV, ["login", "🔑", "Área da loja", "Login da equipe"]].find((n) => n[0] === ui.view) || NAV[0];
   $("#pageTitle").textContent = cur[2];
   $("#pageSubtitle").textContent = cur[3];
+  const chip = $("#userChip");
+  if (chip) chip.innerHTML = isStaff()
+    ? `<span class="badge ${isOwner() ? "amber" : "blue"}">${esc(session.name)} • ${ROLE_LABEL[session.role]}${session.mode === "demo" ? " (demo)" : ""}</span>
+       <button class="btn outline small" onclick="logout()">Sair</button>`
+    : `<button class="btn outline small" onclick="go('login')">🔑 Área da loja</button>`;
+  const resetBtns = [$("#resetDemo"), $("#resetDemoMobile")];
+  resetBtns.forEach((b) => { if (b) b.style.display = can("apagar-historico") ? "" : "none"; });
 }
-function go(view) { ui.view = view; render(); window.scrollTo({ top: 0 }); }
+function go(view) {
+  if (!PUBLIC_VIEWS.includes(view) && !isStaff()) { ui.view = "login"; render(); toast("Entre na área da loja para acessar o sistema.", true); return; }
+  if (OWNER_VIEWS.includes(view) && !isOwner()) { ui.view = "inicio"; render(); toast("Essa área é só da proprietária 🔐", true); return; }
+  ui.view = view; render(); window.scrollTo({ top: 0 });
+}
+/* Lazy loading sem build: o módulo de relatórios/exportação só é
+   baixado quando a proprietária abre a tela pela primeira vez. */
+const lazyLoaded = {};
+function loadLazyModule(src) {
+  if (lazyLoaded[src]) return lazyLoaded[src];
+  lazyLoaded[src] = new Promise((resolve, reject) => {
+    const el = document.createElement("script");
+    el.src = src; el.async = true;
+    el.onload = () => resolve(true);
+    el.onerror = () => reject(new Error("Falha ao carregar " + src));
+    document.head.appendChild(el);
+  });
+  return lazyLoaded[src];
+}
+function viewRelatoriosLazy() {
+  if (typeof window !== "undefined" && window.__BAR_RELATORIOS__) return window.__BAR_RELATORIOS__.viewRelatorios();
+  loadLazyModule("relatorios.js").then(() => { if (ui.view === "relatorios") render(); })
+    .catch(() => toast("Não consegui carregar os relatórios. Confira a conexão.", true));
+  return `<div class="card empty"><div class="big">🔐</div>Carregando caixa e relatórios…</div>`;
+}
 function render() {
+  if (!PUBLIC_VIEWS.includes(ui.view) && !isStaff()) ui.view = "login";
+  if (OWNER_VIEWS.includes(ui.view) && !isOwner()) ui.view = isStaff() ? "inicio" : "login";
   renderNav();
-  const views = { inicio: viewInicio, pdv: viewPdv, pedidos: viewPedidos, cardapio: viewCardapio, comandas: viewComandas, fiado: viewFiado };
+  const views = { inicio: viewInicio, pdv: viewPdv, pedidos: viewPedidos, cardapio: viewCardapio, comandas: viewComandas, fiado: viewFiado, relatorios: viewRelatoriosLazy, login: viewLogin };
   $("#view").innerHTML = views[ui.view]();
   const after = { pdv: afterPdv, cardapio: afterCardapio, fiado: afterFiado }[ui.view];
   if (after) after();
+}
+
+/* ---------- Login da loja (cardápio continua público) ---------- */
+function viewLogin() {
+  if (isStaff()) return `<div class="card empty"><div class="big">👋</div>
+    <p>Você já está dentro como <b>${esc(session.name)}</b> (${ROLE_LABEL[session.role]}).</p>
+    <div class="action-row" style="justify-content:center"><button class="btn" onclick="go('inicio')">Ir para o sistema</button>
+    <button class="btn outline" onclick="logout()">Sair</button></div></div>`;
+  const demo = !syncEnabled();
+  return `
+  <div class="hero"><h2>Área da loja 🔑</h2>
+    <p>O caixa é privado: só a equipe entra aqui. O cliente não precisa de conta — ele pede direto pelo cardápio.</p>
+    <div class="meta"><span>👑 Proprietária: tudo</span><span>🧑‍🍳 Funcionário: operação</span><span>📱 Cliente: só cardápio</span></div></div>
+  ${demo ? `
+  <div class="two-col">
+    <div class="card" style="padding:20px">
+      <h3 style="margin-top:0">👑 Proprietária (demonstração)</h3>
+      <p class="muted small-text">Vê caixa, fechamento, relatórios e fiado completo.</p>
+      <label class="field">PIN de demonstração<input id="pinOwner" inputmode="numeric" autocomplete="one-time-code" placeholder="PIN da dona"></label>
+      <button class="btn amber block" onclick="submitDemoLogin('proprietaria','pinOwner')">Entrar como proprietária</button>
+    </div>
+    <div class="card" style="padding:20px">
+      <h3 style="margin-top:0">🧑‍🍳 Funcionário (demonstração)</h3>
+      <p class="muted small-text">Vende, abre comanda, atende pedido e lança fiado — sem ver o fechamento do caixa.</p>
+      <label class="field">PIN de demonstração<input id="pinStaff" inputmode="numeric" autocomplete="one-time-code" placeholder="PIN do funcionário"></label>
+      <button class="btn block" onclick="submitDemoLogin('funcionario','pinStaff')">Entrar como funcionário</button>
+    </div>
+  </div>
+  <p class="muted small-text" style="text-align:center;margin-top:14px">⚠️ PIN de demonstração (proprietária <b>${esc(DEMO_USERS[0].pin)}</b> • funcionário <b>${esc(DEMO_USERS[1].pin)}</b>) serve só para mostrar a diferença de acesso na visita. Segurança de verdade é o login com email/senha do Supabase + regras no banco.</p>`
+  : `
+  <div class="card" style="padding:20px;max-width:460px;margin:0 auto">
+    <h3 style="margin-top:0">Entrar com email e senha</h3>
+    <p class="muted small-text">Cada pessoa da equipe tem o próprio login. A proprietária libera o acesso de cada um.</p>
+    <form autocomplete="on" onsubmit="event.preventDefault();submitSupabaseLogin()">
+      <label class="field">Email<input id="loginEmail" type="email" name="email" autocomplete="username" placeholder="voce@email.com" required></label>
+      <label class="field">Senha<input id="loginPassword" type="password" name="password" autocomplete="current-password" placeholder="Sua senha" required></label>
+      <button class="btn amber block" type="submit">Entrar</button>
+    </form>
+  </div>`}
+  <div style="text-align:center;margin-top:18px"><button class="btn outline" onclick="go('cardapio')">📱 Sou cliente — ver o cardápio sem login</button></div>`;
+}
+function submitDemoLogin(role, inputId) {
+  try {
+    demoLogin(role, document.getElementById(inputId)?.value);
+    toast(`Bem-vinda(o), ${session.name}!`);
+    go("inicio"); startSyncPolling();
+  } catch (err) { toast(err.message, true); }
+}
+async function submitSupabaseLogin() {
+  try {
+    await supabaseLogin($("#loginEmail")?.value, $("#loginPassword")?.value);
+    toast(`Bem-vinda(o), ${session.name}!`);
+    go("inicio"); startSyncPolling();
+  } catch (err) { toast(err.message, true); }
 }
 
 /* ---------- Início ---------- */
@@ -319,10 +501,14 @@ function viewInicio() {
     <div class="meta"><span>🟢 Aberto agora</span><span>🛵 Delivery ${fmt(DELIVERY_FEE)}</span><span>📒 Fiado controlado</span></div>
   </div>
   <div class="kpis">
-    <div class="card kpi highlight"><div class="label">Vendas de hoje</div><div class="value money">${fmt(total)}</div><div class="hint">${sales.length} venda(s) no caixa</div></div>
+    ${can("caixa-total")
+      ? `<div class="card kpi highlight"><div class="label">Vendas de hoje</div><div class="value money">${fmt(total)}</div><div class="hint">${sales.length} venda(s) no caixa</div></div>`
+      : `<div class="card kpi highlight"><div class="label">Seu turno</div><div class="value" style="font-size:22px">${esc(session?.name || "")}</div><div class="hint">Caixa e fechamento são só da proprietária 🔐</div></div>`}
     <div class="card kpi"><div class="label">Pedidos delivery</div><div class="value">${openOrders().length}</div><div class="hint">em andamento agora</div></div>
     <div class="card kpi"><div class="label">Comandas abertas</div><div class="value">${state.comandas.length}</div><div class="hint">${fmt(comandasTotal)} a receber</div></div>
-    <div class="card kpi"><div class="label">Fiado na rua</div><div class="value money">${fmt(fiadoTotal)}</div><div class="hint">${state.fiado.filter((c) => fiadoBalance(c) > 0).length} cliente(s) devendo</div></div>
+    ${can("fiado-completo")
+      ? `<div class="card kpi"><div class="label">Fiado na rua</div><div class="value money">${fmt(fiadoTotal)}</div><div class="hint">${state.fiado.filter((c) => fiadoBalance(c) > 0).length} cliente(s) devendo</div></div>`
+      : `<div class="card kpi"><div class="label">Caderneta</div><div class="value">${state.fiado.filter((c) => fiadoBalance(c) > 0).length}</div><div class="hint">cliente(s) com fiado aberto</div></div>`}
   </div>
   <h3 class="section-title">Atalhos</h3>
   <div class="quick-grid">
@@ -331,7 +517,7 @@ function viewInicio() {
     <button class="quick" onclick="go('comandas')"><span class="ico">🍽️</span><strong>Comandas</strong><span>Abra mesa, lance item e feche a conta</span></button>
     <button class="quick" onclick="go('fiado')"><span class="ico">📒</span><strong>Caderneta</strong><span>Quem deve, quanto deve e há quanto tempo</span></button>
   </div>
-  <div class="two-col">
+  ${can("caixa-total") ? `<div class="two-col">
     <div>
       <h3 class="section-title">Últimas vendas</h3>
       <div class="card">${sales.length ? [...sales].reverse().slice(0, 5).map((s) => `
@@ -346,7 +532,7 @@ function viewInicio() {
         <div class="list-row"><div class="grow"><strong>${PAY_ICON[pay]} ${PAY_LABEL[pay]}</strong></div><b class="money">${fmt(v)}</b></div>`).join("") : `<div class="empty">Sem movimento hoje.</div>`}
       </div>
     </div>
-  </div>`;
+  </div>` : `<div class="card empty" style="margin-top:16px"><div class="big">🧑‍🍳</div>Operação liberada: venda no caixa, atenda os pedidos, abra comandas e lance fiado.<br>Totais, fechamento e relatórios ficam só com a proprietária.</div>`}`;
 }
 
 /* ---------- Componentes compartilhados ---------- */
@@ -411,13 +597,13 @@ function viewPdv() {
         <button class="btn amber block" style="padding:15px;font-size:16px" ${!total ? "disabled" : ""} onclick="finishSale()">Finalizar venda • ${fmt(total)}</button>
         ${total ? `<button class="btn outline block" style="margin-top:9px" onclick="clearCart()">Limpar carrinho</button>` : ""}
       </div>
-      <div class="card history">
+      ${can("caixa-total") ? `<div class="card history">
         <h3>Caixa de hoje • <span class="money">${fmt(cashTotal)}</span></h3>
         ${sales.length ? [...sales].reverse().slice(0, 6).map((s) => `
           <div class="list-row"><div class="grow"><strong>${esc(s.items.map((i) => `${i.qty}× ${i.name}`).join(", "))}</strong>
           <div class="sub">${timeOf(s.at)} • ${PAY_LABEL[s.pay]}${s.client ? " • " + esc(s.client) : ""}${s.origin === "comanda" ? " • comanda" : ""}</div></div>
           <b class="money">${fmt(s.total)}</b></div>`).join("") : `<div class="empty">Nenhuma venda hoje.</div>`}
-      </div>
+      </div>` : `<div class="card history"><h3>🔐 Caixa privado</h3><p class="muted small-text" style="padding:0 18px 14px">Você registra as vendas normalmente. O total e o histórico do caixa só a proprietária vê.</p></div>`}
     </div>
   </div>`;
 }
@@ -538,14 +724,17 @@ function viewCardapio() {
         <div class="total-row grand"><span>Total</span><span class="money">${fmt(subtotal ? subtotal + DELIVERY_FEE : 0)}</span></div>
       </div>
       <div style="height:14px"></div>
-      <label class="field">Seu nome<input id="custName" placeholder="Ex.: Juliana Mendes" autocomplete="name"></label>
-      <label class="field">WhatsApp<input id="custPhone" placeholder="(34) 99999-9999" inputmode="tel" autocomplete="tel"></label>
-      <label class="field">Endereço de entrega<input id="custAddress" placeholder="Rua, número, bairro" autocomplete="street-address"></label>
-      <label class="field">Observação (opcional)<input id="custNote" placeholder="Ex.: sem cebola, portão azul…"></label>
+      <form autocomplete="on" onsubmit="event.preventDefault();sendOrder()">
+      <label class="field">Seu nome<input id="custName" name="name" placeholder="Ex.: Juliana Mendes" autocomplete="name" value="${esc(ui.customerDraft.name || "")}"></label>
+      <label class="field">WhatsApp<input id="custPhone" name="tel" placeholder="(34) 99999-9999" inputmode="tel" autocomplete="tel" value="${esc(ui.customerDraft.phone || "")}"></label>
+      <label class="field">Endereço de entrega<input id="custAddress" name="street-address" placeholder="Rua, número, bairro" autocomplete="street-address" value="${esc(ui.customerDraft.address || "")}"></label>
+      <label class="field">Observação (opcional)<input id="custNote" name="note" placeholder="Ex.: sem cebola, portão azul…" autocomplete="off"></label>
       <label class="field">Pagamento na entrega
         <select id="custPay"><option value="pix">Pix</option><option value="dinheiro">Dinheiro</option><option value="cartao">Cartão</option></select></label>
-      <button class="btn amber block" style="padding:15px;font-size:16px" ${!subtotal ? "disabled" : ""} onclick="sendOrder()">Enviar pedido • ${fmt(subtotal ? subtotal + DELIVERY_FEE : 0)}</button>
-      <p class="muted small-text" style="text-align:center;margin:12px 0 0">Ao enviar, o pedido cai na hora no painel do bar.</p>
+      <button class="btn amber block" type="submit" style="padding:15px;font-size:16px" ${!subtotal ? "disabled" : ""}>Enviar pedido • ${fmt(subtotal ? subtotal + DELIVERY_FEE : 0)}</button>
+      </form>
+      <p class="muted small-text" style="text-align:center;margin:12px 0 0">Sem cadastro e sem senha: seus dados ficam salvos só neste aparelho para o próximo pedido ser mais rápido.</p>
+      ${ui.customerDraft.name || ui.customerDraft.phone ? `<div style="text-align:center;margin-top:8px"><button class="btn outline small" onclick="clearCustomerData()">Apagar meus dados salvos</button></div>` : ""}
     </div>
   </div>`;
 }
@@ -561,9 +750,13 @@ function afterCardapio() {
     const n = $("#menuSearch"); n.focus(); n.setSelectionRange(n.value.length, n.value.length);
   });
 }
-const setMenuCat = (c) => { ui.menuCat = c; render(); };
-const addToDelivery = (pid) => { changeCart(ui.deliveryCart, pid, 1); render(); };
-const changeDeliveryCart = (pid, d) => { changeCart(ui.deliveryCart, pid, d); render(); };
+function captureCustomerDraft() {
+  const n = $("#custName"), p = $("#custPhone"), a = $("#custAddress");
+  if (n || p || a) ui.customerDraft = { name: n?.value || "", phone: p?.value || "", address: a?.value || "" };
+}
+const setMenuCat = (c) => { captureCustomerDraft(); ui.menuCat = c; render(); };
+const addToDelivery = (pid) => { captureCustomerDraft(); changeCart(ui.deliveryCart, pid, 1); render(); };
+const changeDeliveryCart = (pid, d) => { captureCustomerDraft(); changeCart(ui.deliveryCart, pid, d); render(); };
 async function sendOrder() {
   const name = $("#custName").value.trim(), phone = $("#custPhone").value.trim(), address = $("#custAddress").value.trim();
   if (!name || !phone || !address) { toast("Preencha nome, WhatsApp e endereço pra enviar o pedido.", true); return; }
@@ -571,6 +764,8 @@ async function sendOrder() {
   const total = itemsTotal(items) + DELIVERY_FEE;
   const order = { id: uid(), code: state.nextOrderCode++, at: new Date().toISOString(), status: "novo", customer: name, phone, address, note: $("#custNote").value.trim(), pay: $("#custPay").value, fee: DELIVERY_FEE, items, total };
   state.orders.push(order); save();
+  saveCustomerData({ name, phone, address });
+  ui.customerDraft = { name, phone, address };
   ui.deliveryCart = {};
   let syncNote = "";
   if (syncEnabled()) {
@@ -582,7 +777,7 @@ async function sendOrder() {
     <div class="receipt">${items.map((i) => `${i.qty}× ${esc(i.name)} <span style="float:right">${fmt(i.price * i.qty)}</span>`).join("<br>")}
     <br>Entrega <span style="float:right">${fmt(DELIVERY_FEE)}</span><br><strong>Total <span style="float:right">${fmt(total)}</span></strong><br>
     <em>${PAY_LABEL[order.pay]} na entrega • ${esc(address)}</em></div>
-    <button class="btn block" onclick="closeModal();go('pedidos')">Ver o pedido no painel do bar →</button>`);
+    ${isStaff() ? `<button class="btn block" onclick="closeModal();go('pedidos')">Ver o pedido no painel do bar →</button>` : `<button class="btn block" onclick="closeModal()">Entendi, obrigado!</button>`}`);
   render();
 }
 
@@ -715,7 +910,7 @@ function viewFiado() {
   const totalDebt = state.fiado.reduce((s, c) => s + Math.max(0, fiadoBalance(c)), 0);
   return `
   <div class="toolbar">
-    <span class="muted">Total na rua: <b class="money">${fmt(totalDebt)}</b> • ${state.fiado.filter((c) => fiadoBalance(c) > 0).length} devendo</span>
+    <span class="muted">${can("fiado-completo") ? `Total na rua: <b class="money">${fmt(totalDebt)}</b> • ` : ""}${state.fiado.filter((c) => fiadoBalance(c) > 0).length} devendo</span>
     <span class="spacer"></span>
     <button class="btn" onclick="newFiadoModal()">+ Novo cliente</button>
   </div>
@@ -756,14 +951,14 @@ function fiadoDetail(c) {
     </div>
     <div class="action-row">
       <button class="btn amber" onclick="fiadoLaunchModal('${c.id}')">+ Lançar compra</button>
-      <button class="btn" ${bal <= 0 ? "disabled" : ""} onclick="fiadoPayModal('${c.id}')">💰 Receber pagamento</button>
+      ${can("fiado-completo") ? `<button class="btn" ${bal <= 0 ? "disabled" : ""} onclick="fiadoPayModal('${c.id}')">💰 Receber pagamento</button>` : ""}
     </div>
-    <a class="btn outline block" target="_blank" rel="noopener" href="https://wa.me/${normalizePhoneBR(c.phone) || c.phone.replace(/\D/g, "")}?text=${encodeURIComponent(`Oi, ${c.name.split(" ")[0]}! Aqui é do Bar do Ceará 🍻 Passando pra lembrar da caderneta: saldo de ${fmt(Math.max(0, bal))}. Quando puder passar pra acertar, a gente agradece!`)}">💬 Cobrar pelo WhatsApp</a>
-    <h3 style="margin:22px 0 6px;font-size:15px">Histórico</h3>
-    ${[...c.history].reverse().map((m) => `
+    ${can("fiado-completo") ? `<a class="btn outline block" target="_blank" rel="noopener" href="https://wa.me/${normalizePhoneBR(c.phone) || c.phone.replace(/\D/g, "")}?text=${encodeURIComponent(`Oi, ${c.name.split(" ")[0]}! Aqui é do Bar do Ceará 🍻 Passando pra lembrar da caderneta: saldo de ${fmt(Math.max(0, bal))}. Quando puder passar pra acertar, a gente agradece!`)}">💬 Cobrar pelo WhatsApp</a>
+    <h3 style="margin:22px 0 6px;font-size:15px">Histórico</h3>` : `<p class="muted small-text">Histórico completo, cobrança e recebimento são só da proprietária. Você pode lançar compras normalmente.</p>`}
+    ${can("fiado-completo") ? [...c.history].reverse().map((m) => `
       <div class="mov"><span>${m.type === "compra" ? "🛒" : "💰"}</span>
       <div class="grow">${esc(m.desc)}<div class="sub">${dateOf(m.at)} às ${timeOf(m.at)} • ${m.type === "compra" ? "compra no fiado" : "pagamento"}</div></div>
-      <span class="amt money ${m.type === "compra" ? "plus" : "minus"}">${m.type === "compra" ? "+" : "−"} ${fmt(m.amount)}</span></div>`).join("")}
+      <span class="amt money ${m.type === "compra" ? "plus" : "minus"}">${m.type === "compra" ? "+" : "−"} ${fmt(m.amount)}</span></div>`).join("") : ""}
   </div>`;
 }
 function afterFiado() {
@@ -805,6 +1000,7 @@ function confirmFiadoLaunch(id) {
   toast(fiadoBalance(c) > c.limit ? `⚠️ Lançado — ${c.name} estourou o limite!` : `Lançado no fiado de ${c.name} 📒`);
 }
 function fiadoPayModal(id) {
+  if (!can("fiado-completo")) { toast("Receber pagamento do fiado é só da proprietária 🔐", true); return; }
   const c = state.fiado.find((x) => x.id === id);
   const bal = fiadoBalance(c);
   openModal(`${modalHead("Receber pagamento", `${esc(c.name)} • saldo ${fmt(bal)}`)}
@@ -826,6 +1022,7 @@ function confirmFiadoPay(id) {
 
 /* ---------- Init ---------- */
 function resetDemo() {
+  if (!can("apagar-historico")) { toast("Resetar/apagar histórico é só da proprietária 🔐", true); return; }
   if (!confirm("Resetar a demonstração? Vendas, pedidos, comandas e fiado voltam ao estado inicial.")) return;
   state = seedState(); save();
   ui.cart = {}; ui.deliveryCart = {}; ui.selectedFiado = null;
@@ -836,6 +1033,8 @@ $("#resetDemo").addEventListener("click", resetDemo);
 $("#resetDemoMobile").addEventListener("click", resetDemo);
 $("#todayChip").textContent = new Date().toLocaleDateString("pt-BR", { weekday: "short", day: "2-digit", month: "short" });
 save();
+if (typeof location !== "undefined" && /cardapio/.test(location.hash || location.search || "")) ui.view = "cardapio";
+else if (!isStaff()) ui.view = "login";
 render();
 startSyncPolling();
 if (typeof navigator !== "undefined" && "serviceWorker" in navigator && typeof location !== "undefined" && location.protocol.startsWith("http")) {
@@ -843,5 +1042,7 @@ if (typeof navigator !== "undefined" && "serviceWorker" in navigator && typeof l
 }
 /* Ganchos para testes automatizados (não afetam o uso normal). */
 if (typeof globalThis !== "undefined") {
-  globalThis.__BAR_CEARA__ = { normalizePhoneBR, formatPhoneBR, orderWhatsAppMessage, orderWhatsAppLink, syncEnabled, syncPushOrder, syncPullOrders, syncPatchStatus, mergeRemoteOrders, getState: () => state };
+  globalThis.__BAR_CEARA__ = { normalizePhoneBR, formatPhoneBR, orderWhatsAppMessage, orderWhatsAppLink, syncEnabled, syncPushOrder, syncPullOrders, syncPatchStatus, mergeRemoteOrders, getState: () => state,
+    demoLogin, supabaseLogin, logout, can, isOwner, isStaff, getSession: () => session, go, render, viewInicio, viewPdv, viewCardapio, viewFiado, viewLogin,
+    loadCustomerData, saveCustomerData, clearCustomerData, sendOrder, finishSale, advanceOrder, getUi: () => ui };
 }
